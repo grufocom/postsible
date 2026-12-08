@@ -1,11 +1,17 @@
 # roles/snappymail/tasks/main.yml
 ---
-# ── Installation ──────────────────────────────────────────────────────────────
+# ── Installation / Version detection ──────────────────────────────────────────
 
 - name: Detect installed SnappyMail version
   ansible.builtin.shell: |
+    set -o pipefail
     if [ -f "{{ snappymail_install_path }}/index.php" ]; then
-      grep -oP "(?<=APP_VERSION', ')[^']+" {{ snappymail_install_path }}/index.php 2>/dev/null || echo "unknown"
+      # SnappyMail 2.x/3.x: Version steht in index.php als APP_VERSION-Konstante
+      grep -oP "APP_VERSION['\"]?\s*[,=]\s*['\"]\K[0-9]+\.[0-9]+\.[0-9]+" \
+        "{{ snappymail_install_path }}/index.php" 2>/dev/null | head -n1 \
+      || grep -oP "define\(['\"]APP_VERSION['\"]\s*,\s*['\"]\K[0-9]+\.[0-9]+\.[0-9]+" \
+        "{{ snappymail_install_path }}/index.php" 2>/dev/null | head -n1 \
+      || echo "unknown"
     else
       echo "not_installed"
     fi
@@ -13,26 +19,54 @@
   changed_when: false
   tags: snappymail
 
-- name: Resolve SnappyMail version to install
+- name: Resolve latest SnappyMail release from GitHub
   ansible.builtin.uri:
     url: https://api.github.com/repos/the-djmaze/snappymail/releases/latest
     return_content: yes
-    timeout: 10
+    timeout: 15
+    headers:
+      Accept: application/vnd.github+json
   register: snappymail_latest_release
   failed_when: false
   changed_when: false
   when: snappymail_version == "latest"
   tags: snappymail
 
-- name: Set resolved SnappyMail version
+- name: Determine target SnappyMail version
   ansible.builtin.set_fact:
-    snappymail_version_detected: >-
+    snappymail_target_version: >-
       {{
-        snappymail_latest_release.json.tag_name | default('v2.38.2') | regex_replace('^v', '')
-        if snappymail_version == 'latest'
-        else snappymail_version
+        (snappymail_latest_release.json.tag_name | default('', true) | regex_replace('^v', ''))
+        if (snappymail_version == 'latest'
+            and snappymail_latest_release is defined
+            and snappymail_latest_release.json is defined
+            and snappymail_latest_release.json.tag_name is defined)
+        else (snappymail_version if snappymail_version != 'latest'
+              else (snappymail_installed_version.stdout
+                    if snappymail_installed_version.stdout not in ['not_installed','unknown']
+                    else '2.38.2'))
       }}
   tags: snappymail
+
+- name: Decide whether SnappyMail needs install/update
+  ansible.builtin.set_fact:
+    snappymail_needs_install: >-
+      {{
+        snappymail_installed_version.stdout == 'not_installed'
+        or snappymail_installed_version.stdout == 'unknown'
+        or snappymail_installed_version.stdout != snappymail_target_version
+      }}
+  tags: snappymail
+
+- name: Show SnappyMail version status
+  ansible.builtin.debug:
+    msg: >-
+      installed={{ snappymail_installed_version.stdout }}
+      target={{ snappymail_target_version }}
+      action={{ 'install/update' if snappymail_needs_install else 'no change' }}
+  tags: snappymail
+
+# ── Directories (always ensured) ──────────────────────────────────────────────
 
 - name: Create SnappyMail directories
   ansible.builtin.file:
@@ -45,39 +79,42 @@
     - "{{ snappymail_install_path }}"
     - "{{ snappymail_data_path }}"
     - "{{ snappymail_data_path }}/_data_/_default_/configs"
+    - "{{ snappymail_data_path }}/_data_/_default_/domains"
     - "{{ snappymail_log_path }}"
   tags: snappymail
 
-- name: Download SnappyMail
+# ── Download / Extract (only when target != installed) ────────────────────────
+
+- name: Download SnappyMail tarball to /tmp
   ansible.builtin.get_url:
-    url: "https://github.com/the-djmaze/snappymail/releases/download/v{{ snappymail_version_detected }}/snappymail-{{ snappymail_version_detected }}.tar.gz"
-    dest: "/tmp/snappymail-{{ snappymail_version_detected }}.tar.gz"
-    timeout: 60
-  when: snappymail_installed_version.stdout == "not_installed"
+    url: "https://github.com/the-djmaze/snappymail/releases/download/v{{ snappymail_target_version }}/snappymail-{{ snappymail_target_version }}.tar.gz"
+    dest: "/tmp/snappymail-{{ snappymail_target_version }}.tar.gz"
+    mode: '0644'
+    timeout: 120
+    force: yes
+  when: snappymail_needs_install | bool
   tags: snappymail
 
-- name: Extract SnappyMail
+- name: Extract SnappyMail (in place, preserving data/)
   ansible.builtin.unarchive:
-    src: "/tmp/snappymail-{{ snappymail_version_detected }}.tar.gz"
+    src: "/tmp/snappymail-{{ snappymail_target_version }}.tar.gz"
     dest: "{{ snappymail_install_path }}"
     remote_src: yes
+    extra_opts:
+      - "--overwrite"
     owner: "{{ snappymail_user }}"
     group: "{{ snappymail_group }}"
-  when: snappymail_installed_version.stdout == "not_installed"
+  when: snappymail_needs_install | bool
+  notify: restart php-fpm
   tags: snappymail
 
-# Deploy application.ini AFTER extraction so it overwrites the default.
-# The template is always deployed (not conditional on installation) so that
-# config changes are applied on re-runs too.
-- name: Deploy SnappyMail application.ini
-  ansible.builtin.template:
-    src: application.ini.j2
-    dest: "{{ snappymail_data_path }}/_data_/_default_/configs/application.ini"
-    owner: "{{ snappymail_user }}"
-    group: "{{ snappymail_group }}"
-    mode: '0640'
-    force: yes
+- name: Remove SnappyMail tarball from /tmp
+  ansible.builtin.file:
+    path: "/tmp/snappymail-{{ snappymail_target_version }}.tar.gz"
+    state: absent
+  when: snappymail_needs_install | bool
   tags: snappymail
+
 
 # ── Fail2ban logfile pre-creation ────────────────────────────────────────────
 # Fail2ban bricht den Start ab, wenn die konfigurierte logpath-Datei fehlt.
@@ -125,11 +162,13 @@
   loop: "{{ mail_virtual_domains }}"
   tags: snappymail
 
-# ── Clear cache after domain changes ──────────────────────────────────────────
+# ── Clear cache only when config changed ──────────────────────────────────────
+
 - name: Clear SnappyMail cache
   ansible.builtin.file:
     path: "{{ snappymail_data_path }}/_data_/_default_/cache"
     state: absent
+  when: snappymail_needs_install | bool
   notify: restart php-fpm
   tags: snappymail
 

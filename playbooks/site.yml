@@ -238,9 +238,31 @@
       when: ansible_facts.services is defined and (item + '.service') in ansible_facts.services
       tags: always
 
-    # ── Welcome email per domain ──────────────────────────────────────────────
+    # ── Welcome email per domain (only once per domain) ───────────────────────
+    # Marker files under /etc/postsible/ ensure the welcome mail is sent
+    # exactly once per domain. Removing a marker re-triggers the mail.
 
-    - name: Create welcome email per domain
+    - name: Check which domains still need a welcome email
+      ansible.builtin.stat:
+        path: "/etc/postsible/.welcome-sent-{{ item.domain }}"
+      register: welcome_marker_check
+      loop: "{{ mail_virtual_domains }}"
+      loop_control:
+        label: "{{ item.domain }}"
+      tags: [welcome_email, always]
+
+    - name: Build list of domains that need a welcome email
+      ansible.builtin.set_fact:
+        welcome_pending_domains: >-
+          {{
+            welcome_marker_check.results
+            | selectattr('stat.exists', 'equalto', false)
+            | map(attribute='item')
+            | list
+          }}
+      tags: [welcome_email, always]
+
+    - name: Create welcome email for pending domains
       copy:
         content: |
           From: Postsible Mailserver <postmaster@{{ item.domain }}>
@@ -321,22 +343,45 @@
           ========================================
         dest: "/tmp/welcome_email_{{ item.domain }}.txt"
         mode: '0600'
-      loop: "{{ mail_virtual_domains }}"
+      loop: "{{ welcome_pending_domains }}"
       loop_control:
         label: "{{ item.domain }}"
       tags: [welcome_email, always]
 
-    - name: Send welcome email per domain
-      shell: |
+    - name: Send welcome email for pending domains
+      ansible.builtin.shell: |
+        set -o pipefail
         sendmail {{ item.admin_email }} < /tmp/welcome_email_{{ item.domain }}.txt
       args:
         executable: /bin/bash
       register: welcome_email_results
-      changed_when: false
-      failed_when: false
-      loop: "{{ mail_virtual_domains }}"
+      changed_when: welcome_email_results.rc == 0
+      failed_when: welcome_email_results.rc != 0
+      loop: "{{ welcome_pending_domains }}"
       loop_control:
         label: "{{ item.admin_email }}"
+      tags: [welcome_email, always]
+
+    - name: Mark welcome email as sent for each domain
+      ansible.builtin.copy:
+        content: |
+          Welcome email sent to {{ item.item.admin_email }}
+          at {{ ansible_date_time.iso8601 }}
+        dest: "/etc/postsible/.welcome-sent-{{ item.item.domain }}"
+        mode: '0644'
+      loop: "{{ welcome_email_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.domain }}"
+      when: item is not skipped and item.changed | default(false)
+      tags: [welcome_email, always]
+
+    - name: Clean up temporary welcome email files
+      ansible.builtin.file:
+        path: "/tmp/welcome_email_{{ item.domain }}.txt"
+        state: absent
+      loop: "{{ welcome_pending_domains }}"
+      loop_control:
+        label: "{{ item.domain }}"
       tags: [welcome_email, always]
 
     # ── DNS summary ───────────────────────────────────────────────────────────
