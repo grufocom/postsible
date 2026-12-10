@@ -185,7 +185,7 @@
 
 - name: Create SnappyMail plugin directory
   ansible.builtin.file:
-    path: "{{ snappymail_install_path }}/plugins"
+    path: "{{ snappymail_data_path }}/_data_/_default_/plugins"
     state: directory
     owner: "{{ snappymail_user }}"
     group: "{{ snappymail_group }}"
@@ -194,7 +194,7 @@
 
 - name: Create SnappyMail postsible-integration directory
   ansible.builtin.file:
-    path: "{{ snappymail_install_path }}/plugins/postsible-integration"
+    path: "{{ snappymail_data_path }}/_data_/_default_/plugins/postsible-integration"
     state: directory
     owner: "{{ snappymail_user }}"
     group: "{{ snappymail_group }}"
