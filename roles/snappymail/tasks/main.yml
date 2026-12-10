@@ -192,6 +192,15 @@
     mode: '0755'
   tags: snappymail
 
+- name: Create SnappyMail postsible-integration directory
+  ansible.builtin.file:
+    path: "{{ snappymail_install_path }}/plugins/postsible-integration"
+    state: directory
+    owner: "{{ snappymail_user }}"
+    group: "{{ snappymail_group }}"
+    mode: '0755'
+  tags: snappymail
+
 - name: Deploy vacation plugin JS into SnappyMail plugin directory
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../roles/vacation/files/vacation-plugin.js"
